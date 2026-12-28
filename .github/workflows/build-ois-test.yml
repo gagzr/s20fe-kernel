@@ -1,0 +1,99 @@
+name: Build s20fe-kernel cam_ois grace-window test
+
+on:
+  push:
+    branches:
+      - ois-grace-test
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift || true
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Checkout ois-grace-test
+        uses: actions/checkout@v4
+        with:
+          ref: ois-grace-test
+          fetch-depth: 1
+
+      - name: Apply cam_ois grace-window patch
+        run: |
+          git apply --check ois-patches/0001-cam_ois-defer-power-down-grace-window.patch
+          git apply ois-patches/0001-cam_ois-defer-power-down-grace-window.patch
+          git diff --stat
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev zlib1g-dev lz4 dwarves cpio kmod \
+            libclang-dev build-essential python3 curl ca-certificates tar gzip
+
+      - name: Download clang-r547379
+        run: |
+          mkdir -p clang-r547379
+          curl -fL --retry 5 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" \
+            | tar -xz -C clang-r547379
+          ./clang-r547379/bin/clang --version
+
+      - name: Install Rust 1.100.0 and bindgen-cli
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.100.0 --component rust-src --profile minimal
+          rustup default 1.100.0
+          cargo install bindgen-cli --locked
+          rustc --version
+          bindgen --version
+          echo "RUSTUP_TOOLCHAIN=1.100.0" >> "$GITHUB_ENV"
+
+      - name: Configure kernel and assert critical flags
+        run: |
+          export PATH="$(pwd)/clang-r547379/bin:$HOME/.cargo/bin:$PATH"
+          export ARCH=arm64
+          mkdir -p out
+          BUILD_VAR="-j$(nproc) -C $(pwd) O=$(pwd)/out ARCH=arm64 LLVM=1"
+          make $BUILD_VAR vendor/kona-perf_defconfig vendor/samsung/kona-sec-common.config vendor/samsung/r8q.config
+          grep -E '^(CONFIG_RUST|CONFIG_SAMSUNG_OIS_MCU_STM32|CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_LOCALVERSION)=' out/.config
+          grep -qx 'CONFIG_RUST=y' out/.config
+          grep -qx 'CONFIG_SAMSUNG_OIS_MCU_STM32=y' out/.config
+          grep -qx 'CONFIG_KSU=y' out/.config
+          grep -qx 'CONFIG_KSU_SUSFS=y' out/.config
+
+      - name: Compile kernel and Image.gz
+        run: |
+          set -o pipefail
+          export PATH="$(pwd)/clang-r547379/bin:$HOME/.cargo/bin:$PATH"
+          export ARCH=arm64
+          BUILD_VAR="-j$(nproc) -C $(pwd) O=$(pwd)/out ARCH=arm64 LLVM=1"
+          make $BUILD_VAR 2>&1 | tee out_build.log
+          make $BUILD_VAR Image.gz 2>&1 | tee -a out_build.log
+          cat out/arch/arm64/boot/dts/vendor/qcom/*.dtb > out/arch/arm64/boot/dts/vendor/qcom/dtb
+          ls -lh out/arch/arm64/boot/Image.gz out/arch/arm64/boot/dts/vendor/qcom/dtb out/arch/arm64/boot/dtbo.img
+          echo "=== OIS SYMBOLS ==="
+          ./clang-r547379/bin/llvm-nm out/vmlinux | grep -E 'cam_ois_power_down_work_fn|cam_ois_teardown_resources'
+
+      - name: Upload kernel artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r8q-ois-grace-kernel
+          if-no-files-found: warn
+          path: |
+            out/arch/arm64/boot/Image.gz
+            out/arch/arm64/boot/dts/vendor/qcom/dtb
+            out/arch/arm64/boot/dtbo.img
+            out/.config
+            out_build.log
